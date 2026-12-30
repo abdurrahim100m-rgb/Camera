@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air Strings</title>
+<style>
+body{margin:0;background:#0b0c10;color:#eee;font:14px monospace;text-align:center}
+#wrap{position:relative;display:inline-block;max-width:100%}
+canvas{max-width:100%;max-height:85vh;display:block}
+#log{position:absolute;right:4px;bottom:4px;background:#000b;padding:6px;text-align:left;font-size:11px;pointer-events:none;white-space:pre}
+button{font:16px monospace;margin:8px;padding:10px 18px}
+</style>
+</head>
+<body>
+<div><button id="start">Start camera</button><button id="clear">Clear strings</button></div>
+<div id="wrap"><canvas id="c"></canvas><div id="log"></div></div>
+<p id="msg">Dui haat er buro angul + torjoni chimti dao, tene chere dao = string. Angul diye kete dao = sur.</p>
+<script type="module">
+const V = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const $ = id => document.getElementById(id);
+const c = $('c'), g = c.getContext('2d'), video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const NOTES = [['C6',1046.5],['A5',880],['G5',784],['E5',659.3],['D5',587.3],['C5',523.3],['A4',440],['G4',392],['E4',329.6],['D4',293.7],['C4',261.6],['A3',220],['G3',196]];
+let ac, landmarker, strings = [], pending = null, sparks = [], lines = [], lastTips = {}, pinched = {}, lastTime = -1;
+
+const log = t => { lines = [...lines, '> ' + t].slice(-8); $('log').textContent = lines.join('\n'); };
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function pluck(freq) {
+  const sr = ac.sampleRate, buf = ac.createBuffer(1, sr * 2, sr), d = buf.getChannelData(0);
+  const n = Math.round(sr / freq);
+  for (let i = 0; i < d.length; i++)
+    d[i] = i < n ? Math.random() * 2 - 1 : 0.498 * (d[i - n] + d[i - n + 1]);
+  const s = ac.createBufferSource(), v = ac.createGain();
+  s.buffer = buf; v.gain.value = 0.5; s.connect(v).connect(ac.destination); s.start();
+}
+
+function cross(p, q, a, b) {
+  const side = (o, u, w) => (u.x - o.x) * (w.y - o.y) - (u.y - o.y) * (w.x - o.x);
+  return side(a, b, p) * side(a, b, q) < 0 && side(p, q, a) * side(p, q, b) < 0;
+}
+
+function drawString(s, now) {
+  const age = (now - s.hit) / 1000, amp = age < 1.5 ? 14 * (1 - age / 1.5) : 0;
+  const mx = (s.a.x + s.b.x) / 2, my = (s.a.y + s.b.y) / 2;
+  g.shadowColor = '#ffd36b'; g.shadowBlur = 16; g.strokeStyle = amp ? '#fff3c4' : '#e8e4ff'; g.lineWidth = 3;
+  g.beginPath(); g.moveTo(s.a.x, s.a.y);
+  g.quadraticCurveTo(mx, my + Math.sin(now / 12) * amp * 2, s.b.x, s.b.y); g.stroke();
+  g.shadowBlur = 0; g.fillStyle = '#fff'; g.fillText(s.name, mx, my - 10);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (video.currentTime === lastTime) return;
+  lastTime = video.currentTime;
+  const W = c.width, H = c.height;
+  const res = landmarker.detectForVideo(video, now);
+  g.save(); g.translate(W, 0); g.scale(-1, 1); g.drawImage(video, 0, 0, W, H); g.restore();
+
+  const pinchPoints = [], tips = {};
+  res.landmarks.forEach((lm, i) => {
+    const key = res.handednesses[i][0].categoryName;
+    const p = lm.map(k => ({ x: (1 - k.x) * W, y: k.y * H }));
+    g.strokeStyle = '#ff3b30'; g.lineWidth = 2;
+    for (const [a, b] of BONES) { g.beginPath(); g.moveTo(p[a].x, p[a].y); g.lineTo(p[b].x, p[b].y); g.stroke(); }
+    g.fillStyle = '#9dff57';
+    for (const k of p) { g.beginPath(); g.arc(k.x, k.y, 4, 0, 7); g.fill(); }
+
+    const gap = dist(p[4], p[8]) / (dist(p[0], p[9]) || 1);
+    pinched[key] = gap < (pinched[key] ? 0.45 : 0.28);
+    if (pinched[key]) { pinchPoints.push({ x: (p[4].x + p[8].x) / 2, y: (p[4].y + p[8].y) / 2 }); return; }
+
+    for (const t of [8, 12]) {
+      const id = key + t, prev = lastTips[id];
+      tips[id] = p[t];
+      if (!prev) continue;
+      for (const s of strings) {
+        if (now - s.hit > 180 && cross(prev, p[t], s.a, s.b)) {
+          s.hit = now; pluck(s.freq); log('play ' + s.name);
+          for (let j = 0; j < 30; j++) sparks.push({ x: p[t].x, y: p[t].y, vx: (Math.random() - .5) * 8, vy: (Math.random() - .5) * 8, life: 1 });
+        }
+      }
+    }
+  });
+  lastTips = tips;
+
+  if (pinchPoints.length === 2) {
+    const [a, b] = pinchPoints;
+    const ratio = Math.min(dist(a, b) / (W * 0.8), 0.999);
+    const [name, freq] = NOTES[Math.floor(ratio * NOTES.length)];
+    pending = { a, b, name, freq, hit: -1e9 };
+    drawString(pending, now);
+  } else if (pending) {
+    if (dist(pending.a, pending.b) > W * 0.1) {
+      strings = [...strings, pending].slice(-6);
+      pluck(pending.freq); log('new string ' + pending.name);
+    }
+    pending = null;
+  }
+
+  strings.forEach(s => drawString(s, now));
+  sparks = sparks.filter(s => (s.life -= 0.03) > 0);
+  for (const s of sparks) {
+    s.x += s.vx; s.y += s.vy;
+    g.fillStyle = `rgba(255,230,160,${s.life})`; g.fillRect(s.x, s.y, 3, 3);
+  }
+}
+
+$('clear').onclick = () => { strings = []; log('cleared'); };
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  try {
+    ac = new AudioContext();
+    $('msg').textContent = 'Loading...';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 } } });
+    await video.play();
+    const { FilesetResolver, HandLandmarker } = await import(V + '/vision_bundle.mjs');
+    landmarker = await HandLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(V + '/wasm'), {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task', delegate: 'GPU' },
+      runningMode: 'VIDEO', numHands: 2
+    });
+    c.width = video.videoWidth; c.height = video.videoHeight;
+    g.font = '18px monospace';
+    $('msg').textContent = 'Chimti diye string banao, angul diye bajao!';
+    requestAnimationFrame(frame);
+  } catch (e) {
+    $('msg').textContent = 'Error: ' + e.message;
+    $('start').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
